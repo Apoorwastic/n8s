@@ -1,0 +1,210 @@
+[
+  {
+    "id": "2",
+    "name": "Query Recommendations",
+    "nodes": [
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "recommend"
+        },
+        "name": "Webhook",
+        "type": "n8n-nodes-base.webhook"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Prepare: pull customer_id and query\nconst body = items[0].json;\nconst customer_id = body.customer_id || null;\nconst query = body.query || '';\nreturn [{ json: { customer_id, query } }];"
+        },
+        "name": "PrepareQuery",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "requestMethod": "POST",
+          "url": "https://api.openai.com/v1/embeddings",
+          "options": {
+            "bodyContentType": "json",
+            "bodyParametersJson": "={ \"model\": \"text-embedding-3-small\", \"input\": $json.query }"
+          },
+          "headers": {
+            "Authorization": "Bearer {{$env.OPENAI_API_KEY}}",
+            "Content-Type": "application/json"
+          }
+        },
+        "name": "CreateQueryEmbedding",
+        "type": "n8n-nodes-base.httpRequest"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Put embedding on the item json for the next node\nif ($json.data && $json.data.length) { $json.embedding = $json.data[0].embedding; }\nreturn items;"
+        },
+        "name": "MapQueryEmbedding",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "requestMethod": "POST",
+          "url": "={{$env.SUPABASE_URL}}/rest/v1/rpc/vector_search",
+          "options": {
+            "bodyContentType": "json",
+            "bodyParametersJson": "={ \"query_embedding\": $json.embedding, \"limit_count\": 8 }"
+          },
+          "headers": {
+            "apikey": "={{$env.SUPABASE_KEY}}",
+            "Authorization": "Bearer {{$env.SUPABASE_KEY}}",
+            "Content-Type": "application/json"
+          }
+        },
+        "name": "SupabaseVectorSearch",
+        "type": "n8n-nodes-base.httpRequest"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Compute ragScores per product (1 / (1 + distance)) and aggregate\nconst rows = items[0].json || [];\nconst rag = {};\nfor (const r of rows) {\n  const pid = r.product_id;\n  const distance = r.distance || 1.0;\n  const sim = 1 / (1 + distance);\n  rag[pid] = Math.max(rag[pid] || 0, sim);\n}\nreturn [{ json: { ragScores: rag } }];"
+        },
+        "name": "ComputeRAGScores",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Placeholder for CF scores. In real use, call Supabase to query cooccurrence table based on customer's purchases.\nconst rag = items[0].json.ragScores || {};\nconst cf = {};\nfor (const p in rag) cf[p] = Math.random() * 0.5; // demo-only random CF\nconst alpha = 0.6, beta = 0.4;\nconst merged = [];\nfor (const p in rag) {\n  merged.push({ product_id: p, score: alpha * rag[p] + beta * cf[p] });\n}\nmerged.sort((a, b) => b.score - a.score);\nreturn merged.slice(0, 6).map(x => ({ json: x }));"
+        },
+        "name": "CombineScores",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Build LLM prompt: fetch product metadata (lightweight example; in production fetch from DB). We include product ids and scores.\nconst top = items.map(i => i.json).slice(0, 6);\nlet prompt = 'You are an e-commerce assistant. For each product listed below produce a 2-sentence reason why this product suits the customer and a 1-line upsell suggestion. Use only facts from the product catalog and reviews.\\n\\nProducts:\\n';\nfor (const t of top) prompt += `- product_id: ${t.product_id} (score: ${Number(t.score).toFixed(3)})\\n`;\nprompt += '\\nReturn a JSON array like [{\"product_id\":\"...\",\"reason\":\"...\",\"upsell\":\"...\"}]';\nreturn [{ json: { prompt } }];"
+        },
+        "name": "BuildLLMPrompt",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "requestMethod": "POST",
+          "url": "https://api.openai.com/v1/chat/completions",
+          "options": {
+            "bodyContentType": "json",
+            "bodyParametersJson": "={ \"model\": \"gpt-4o-mini\", \"messages\": [ { \"role\": \"system\", \"content\": \"You are a helpful e-commerce assistant. Use only the provided context and be concise.\" }, { \"role\": \"user\", \"content\": $json.prompt } ], \"temperature\": 0.2, \"max_tokens\": 400 }"
+          },
+          "headers": {
+            "Authorization": "Bearer {{$env.OPENAI_API_KEY}}",
+            "Content-Type": "application/json"
+          }
+        },
+        "name": "CallLLM",
+        "type": "n8n-nodes-base.httpRequest"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Map OpenAI response to webhook output\nconst out = items[0].json;\nlet text = '';\nif (out && out.choices && out.choices.length) text = out.choices[0].message.content;\nreturn [{ json: { recommendations_text: text } }];"
+        },
+        "name": "ReturnResponse",
+        "type": "n8n-nodes-base.function"
+      }
+    ],
+    "connections": {
+      "Webhook": {
+        "main": [
+          [
+            {
+              "node": "PrepareQuery",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PrepareQuery": {
+        "main": [
+          [
+            {
+              "node": "CreateQueryEmbedding",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CreateQueryEmbedding": {
+        "main": [
+          [
+            {
+              "node": "MapQueryEmbedding",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "MapQueryEmbedding": {
+        "main": [
+          [
+            {
+              "node": "SupabaseVectorSearch",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SupabaseVectorSearch": {
+        "main": [
+          [
+            {
+              "node": "ComputeRAGScores",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ComputeRAGScores": {
+        "main": [
+          [
+            {
+              "node": "CombineScores",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CombineScores": {
+        "main": [
+          [
+            {
+              "node": "BuildLLMPrompt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "BuildLLMPrompt": {
+        "main": [
+          [
+            {
+              "node": "CallLLM",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CallLLM": {
+        "main": [
+          [
+            {
+              "node": "ReturnResponse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "active": false,
+    "settings": {}
+  }
+]
