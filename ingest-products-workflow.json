@@ -1,0 +1,148 @@
+[
+  {
+    "id": "1",
+    "name": "Ingest Products & Reviews -> Supabase",
+    "nodes": [
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "ingest-products"
+        },
+        "name": "Webhook",
+        "type": "n8n-nodes-base.webhook"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Expect body with arrays: products, reviews\nconst body = items[0].json;\nconst products = body.products || [];\nconst reviews = body.reviews || [];\nreturn [{ json: { products, reviews } }];"
+        },
+        "name": "ParsePayload",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Expand products to items for chunking\nconst out = [];\nfor (const p of $json.products) out.push({ json: { product: p } });\nreturn out;"
+        },
+        "name": "SplitProducts",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Chunk product.description into ~800-char chunks\nconst text = $json.product.description || '';\nconst size = 800;\nconst chunks = [];\nfor (let i = 0; i < text.length; i += size) {\n  chunks.push({ json: { product_id: $json.product.id, chunk_text: text.slice(i, i + size), chunk_order: Math.floor(i / size), source: 'description' } });\n}\nreturn chunks;"
+        },
+        "name": "ChunkDescription",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "requestMethod": "POST",
+          "url": "https://api.openai.com/v1/embeddings",
+          "options": {
+            "bodyContentType": "json",
+            "bodyParametersJson": "={ \"model\": \"text-embedding-3-small\", \"input\": $json.chunk_text }"
+          },
+          "headers": {
+            "Authorization": "Bearer {{$env.OPENAI_API_KEY}}",
+            "Content-Type": "application/json"
+          }
+        },
+        "name": "CreateEmbedding",
+        "type": "n8n-nodes-base.httpRequest"
+      },
+      {
+        "parameters": {
+          "functionCode": "// Map response to a shape with embedding on json.embedding\nif ($json.data && $json.data.length) {\n  $json.embedding = $json.data[0].embedding;\n}\nreturn items;"
+        },
+        "name": "MapEmbedding",
+        "type": "n8n-nodes-base.function"
+      },
+      {
+        "parameters": {
+          "requestMethod": "POST",
+          "url": "={{$env.SUPABASE_URL}}/rest/v1/product_chunks",
+          "options": {
+            "bodyContentType": "json",
+            "bodyParametersJson": "={ \"product_id\": $json.product_id, \"chunk_text\": $json.chunk_text, \"chunk_order\": $json.chunk_order, \"source\": $json.source, \"embedding\": $json.embedding }"
+          },
+          "headers": {
+            "apikey": "={{$env.SUPABASE_KEY}}",
+            "Authorization": "Bearer {{$env.SUPABASE_KEY}}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation"
+          }
+        },
+        "name": "InsertChunkToSupabase",
+        "type": "n8n-nodes-base.httpRequest"
+      }
+    ],
+    "connections": {
+      "Webhook": {
+        "main": [
+          [
+            {
+              "node": "ParsePayload",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParsePayload": {
+        "main": [
+          [
+            {
+              "node": "SplitProducts",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitProducts": {
+        "main": [
+          [
+            {
+              "node": "ChunkDescription",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ChunkDescription": {
+        "main": [
+          [
+            {
+              "node": "CreateEmbedding",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CreateEmbedding": {
+        "main": [
+          [
+            {
+              "node": "MapEmbedding",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "MapEmbedding": {
+        "main": [
+          [
+            {
+              "node": "InsertChunkToSupabase",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "active": false,
+    "settings": {}
+  }
+]
